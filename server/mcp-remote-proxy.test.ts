@@ -277,14 +277,14 @@ describe("scoped remote MCP subprocess", () => {
     expect(upstreamDiscover.params?._meta).toEqual({ "io.modelcontextprotocol/protocolVersion": "2026-07-28" });
   });
 
-  it("puts the negotiated revision, not a newer echo, on upstream requests", async () => {
+  it("ends the upstream session rather than talk a revision the server already refused", async () => {
     fixture = await remoteFixture("http", { echoProtocolVersion: "2026-07-28" });
     start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
-    await initialize();
-    send({ id: 2, method: "tools/list" });
-    await answer();
-    expect(fixture.headers.length).toBeGreaterThan(1);
-    for (const header of fixture.headers.slice(1)) expect(header["mcp-protocol-version"]).toBe("2025-06-18");
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fixture", version: "1" } } });
+    const reply = await answer();
+    expect(reply.error.message).toContain("2026-07-28");
+    expect(reply.error.message).toContain("2025-06-18");
+    expect(fixture.headers.length).toBe(1);
   });
 
   it("writes an upstream failure to stderr as well as the reply", async () => {

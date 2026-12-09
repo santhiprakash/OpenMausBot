@@ -217,6 +217,20 @@ describe("remote MCP probe", () => {
     }
   });
 
+  it("names the two revisions when the server speaks a newer MCP protocol than this client", async () => {
+    const fake = await startFakeHttpMcp({ protocolVersion: "2025-11-25", requireProtocolVersion: "2025-11-25" });
+    try {
+      const result = await probeMcpServer({ type: "http", url: fake.url, headers: {}, enabled: false }, 2_000);
+      expect(result).toEqual({
+        ok: false,
+        error: "The server speaks MCP protocol version 2025-11-25; OpenMausBot speaks 2025-06-18, so it cannot use this server.",
+      });
+      expect(fake.toolsLists).toBe(0);
+    } finally {
+      await fake.close();
+    }
+  });
+
   it("says the keys were refused when a server answers an MCP unauthorized error with HTTP 200", async () => {
     const server = createServer((req, res) => {
       let body = "";

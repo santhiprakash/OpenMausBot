@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { McpRpcError, RemoteMcpClient, bypassesProxy, plainHttpProxyFetch } from "./mcp-http.ts";
+import { McpHttpError, McpProtocolVersionError, McpRpcError, RemoteMcpClient, bypassesProxy, plainHttpProxyFetch } from "./mcp-http.ts";
 import { startFakeHttpMcp, type FakeHttpMcp } from "./testing/fake-http-mcp-server.ts";
 
 let fake: FakeHttpMcp | undefined;
@@ -131,15 +131,34 @@ describe("a server's JSON-RPC error", () => {
 });
 
 describe("the protocol version the server answers with", () => {
-  it.each([
-    { echo: "2026-07-28", wire: "2025-06-18" },
-    { echo: "2024-11-05", wire: "2024-11-05" },
-  ])("puts $wire, not the echoed $echo, on later requests", async ({ echo, wire }) => {
-    fake = await startFakeHttpMcp({ tools: [{ name: "still_available" }], protocolVersion: echo });
+  it("speaks an older revision the server negotiated down to", async () => {
+    fake = await startFakeHttpMcp({ tools: [{ name: "still_available" }], protocolVersion: "2024-11-05" });
     client = new RemoteMcpClient({ type: "http", url: fake.url, headers: {} });
     await client.initialize("fixture", AbortSignal.timeout(5_000));
     await client.request("tools/list", {}, AbortSignal.timeout(5_000));
-    for (const headers of fake.seenHeaders.slice(1)) expect(headers["mcp-protocol-version"]).toBe(wire);
+    for (const headers of fake.seenHeaders.slice(1)) expect(headers["mcp-protocol-version"]).toBe("2024-11-05");
+  });
+
+  it("ends the session on a revision this client does not speak instead of talking one the server refused", async () => {
+    fake = await startFakeHttpMcp({ tools: [{ name: "still_available" }], protocolVersion: "2025-11-25", requireProtocolVersion: "2025-11-25" });
+    client = new RemoteMcpClient({ type: "http", url: fake.url, headers: {} });
+    const failure: unknown = await client.initialize("fixture", AbortSignal.timeout(5_000)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(McpProtocolVersionError);
+    expect(failure).toMatchObject({ kind: "protocol", serverVersion: "2025-11-25", clientVersion: "2025-06-18" });
+    // Only the negotiating initialize ever reached the server: nothing carried a version it had refused.
+    expect(fake.seenHeaders).toHaveLength(1);
+    expect(fake.toolsLists).toBe(0);
+  });
+
+  it("does not echo a version that is not an MCP revision date", async () => {
+    const junk = `draft <${"x".repeat(120)}>`;
+    fake = await startFakeHttpMcp({ tools: [{ name: "still_available" }], protocolVersion: junk });
+    client = new RemoteMcpClient({ type: "http", url: fake.url, headers: {} });
+    const failure: unknown = await client.initialize("fixture", AbortSignal.timeout(5_000)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(McpHttpError);
+    expect(failure).toMatchObject({ kind: "protocol" });
+    expect(String(failure)).not.toContain(junk);
+    expect(fake.seenHeaders).toHaveLength(1);
   });
 });
 

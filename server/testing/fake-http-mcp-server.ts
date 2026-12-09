@@ -65,6 +65,9 @@ export interface FakeHttpMcpOptions {
   serverTitle?: string;
   /** the protocolVersion the initialize answer echoes (default the offered "2025-06-18") */
   protocolVersion?: string;
+  /** answer HTTP 400 to every POST after initialize whose mcp-protocol-version is not this, as a server that
+   * supports only a newer revision does (initialize itself negotiates the version, so it is exempt) */
+  requireProtocolVersion?: string;
   /** answer only at the server's own path (/mcp; /sse and /messages for SSE) and 404 anywhere else, as a Cloudflare
    * Worker's McpAgent serves /mcp and not /mcp/ */
   exactPath?: boolean;
@@ -244,7 +247,7 @@ export async function startFakeHttpMcp(options: FakeHttpMcpOptions = {}): Promis
         return;
       }
       const guardsCallsOnly = options.guard === "tools/call" || options.guard === "listed-tools";
-      const body = guardsCallsOnly && req.method === "POST" ? await readBody(req) : undefined;
+      const body = (guardsCallsOnly || options.requireProtocolVersion !== undefined) && req.method === "POST" ? await readBody(req) : undefined;
       const early = body === undefined ? undefined : JSON.parse(body || "{}") as { id?: unknown; method?: unknown; params?: { name?: unknown } };
       if (options.guard === "listed-tools" && early?.method === "tools/call" && !(tools ?? []).some((tool) => tool.name === early.params?.name)) {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: early.id, error: { code: -32602, message: "Tools Call name is not found in the list of tools" } }));
@@ -262,6 +265,15 @@ export async function startFakeHttpMcp(options: FakeHttpMcpOptions = {}): Promis
           "content-type": "application/json",
           ...(options.wwwAuthenticate ? { "www-authenticate": options.wwwAuthenticate } : {}),
         }).end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      if (options.requireProtocolVersion !== undefined && req.method === "POST" && early?.method !== "initialize"
+          && req.headers["mcp-protocol-version"] !== options.requireProtocolVersion) {
+        res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: early?.id ?? null, error: {
+          code: -32022,
+          message: "Unsupported protocol version",
+          data: { supported: [options.requireProtocolVersion], requested: req.headers["mcp-protocol-version"] ?? null },
+        } }));
         return;
       }
       if (transport === "sse" && req.method === "GET") {

@@ -34,6 +34,19 @@ export class McpRpcError extends McpHttpError {
   }
 }
 
+/** A server answered initialize with a revision this client does not speak: the session cannot continue. */
+export class McpProtocolVersionError extends McpHttpError {
+  readonly serverVersion: string;
+  readonly clientVersion: string;
+
+  constructor(serverVersion: string, clientVersion: string) {
+    super("protocol", `the server speaks MCP protocol version ${serverVersion}; this client speaks ${clientVersion}`);
+    this.name = "McpProtocolVersionError";
+    this.serverVersion = serverVersion;
+    this.clientVersion = clientVersion;
+  }
+}
+
 /** Whop's official server lists 425 tools in 1.2 MB of JSON (one tool ~51 KB), so a 1 MB cap refused it. */
 export const MAX_REMOTE_MCP_BYTES = 32 * 1024 * 1024;
 const PROTOCOL_VERSION = "2025-06-18";
@@ -253,9 +266,17 @@ export class RemoteMcpClient {
     } else {
       result = await this.request("initialize", params, signal);
     }
-    // The session speaks the offered revision only: a server echoing a newer one must not put it on the wire.
+    // The session speaks the offered revision only: a server naming a revision this client does not know ends it
+    // here, rather than the client continuing on a revision the server has already refused (MCP lifecycle:
+    // a client that does not support the server's version disconnects).
     if (isRecord(result) && typeof result.protocolVersion === "string") {
-      this.protocolVersion = result.protocolVersion <= PROTOCOL_VERSION ? result.protocolVersion : PROTOCOL_VERSION;
+      const offered = result.protocolVersion;
+      // The echoed string is remote text that may be shown to the person: only a revision date is ever repeated.
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(offered)) {
+        throw new McpHttpError("protocol", "the server returned an MCP protocol version that is not a revision date");
+      }
+      if (offered > PROTOCOL_VERSION) throw new McpProtocolVersionError(offered, PROTOCOL_VERSION);
+      this.protocolVersion = offered;
     }
     await this.notify("notifications/initialized", undefined, signal);
     return result;

@@ -7,7 +7,7 @@ import {
 import { createLineSplitter } from "./mcp-bridge.ts";
 import { mcpCommandEnvironment } from "./mcp-environment.ts";
 import { UI_EXTENSION, withUiExtension } from "./mcp-app-observer.ts";
-import { MAX_REMOTE_MCP_BYTES, McpHttpError, McpRpcError, REMOTE_MCP_STARTUP_MS, RemoteMcpClient } from "./mcp-http.ts";
+import { MAX_REMOTE_MCP_BYTES, McpHttpError, McpProtocolVersionError, McpRpcError, REMOTE_MCP_STARTUP_MS, RemoteMcpClient } from "./mcp-http.ts";
 import { discoverMcpAuth } from "./mcp-oauth-discovery.ts";
 import { isRemoteMcpServer, type StoredMcpServer, type StoredRemoteMcpServer, type StoredStdioMcpServer } from "./mcp-registry.ts";
 import { killCliTree, spawnCli } from "./procs.ts";
@@ -221,6 +221,9 @@ async function probeRemoteMcpServer(
     }
     if (error instanceof McpHttpError && error.kind === "status") {
       return { ok: false, error: `The server answered HTTP ${error.status}. Check the address and headers.`, ...(error.status !== undefined && error.status >= 500 ? { reason: "unreachable" as const } : {}) };
+    }
+    if (error instanceof McpProtocolVersionError) {
+      return { ok: false, error: `The server speaks MCP protocol version ${error.serverVersion}; OpenMausBot speaks ${error.clientVersion}, so it cannot use this server.` };
     }
     if (error instanceof McpHttpError && error.kind === "protocol") {
       return { ok: false, error: "The server did not return a valid MCP tools list." };
