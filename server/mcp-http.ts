@@ -39,6 +39,10 @@ export class McpRpcError extends McpHttpError {
 /** Whop's official server lists 425 tools in 1.2 MB of JSON (one tool ~51 KB), so a 1 MB cap refused it. */
 export const MAX_REMOTE_MCP_BYTES = 32 * 1024 * 1024;
 const PROTOCOL_VERSION = "2025-11-25";
+/** MCP 2026-07-28 dropped the handshake for per-request metadata: these are its fields in `_meta`. */
+const PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities";
+const CLIENT_INFO_META = "io.modelcontextprotocol/clientInfo";
 const ERROR_BODY_MAX_BYTES = 4_096;
 const ERROR_BODY_TIMEOUT_MS = 1_000;
 
@@ -304,6 +308,9 @@ export class RemoteMcpClient {
   private readonly onNotification: ((message: JsonRpcMessage) => void) | undefined;
   private sessionId: string | null = null;
   private protocolVersion: string | null = null;
+  private modernVersion: string | null = null;
+  private clientInfo: Record<string, unknown> = { name: "OpenMausBot", version: "1" };
+  private clientCapabilities: Record<string, unknown> = {};
   private nextId = 1;
   private closed = false;
   private readonly pending = new Map<number, Pending>();
@@ -324,11 +331,14 @@ export class RemoteMcpClient {
    * refused handshake with `extensions` is sent once more without them. */
   async initialize(clientName: string, signal: AbortSignal, options: { extensions?: Record<string, unknown> } = {}): Promise<unknown> {
     const params = { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: clientName, version: "1" } };
+    this.clientInfo = params.clientInfo;
+    this.clientCapabilities = params.capabilities;
     let result: unknown;
     if (options.extensions && Object.keys(options.extensions).length) {
       try {
         result = await this.request("initialize", { ...params, capabilities: { extensions: options.extensions } }, signal);
         this.extensions = "ok";
+        this.clientCapabilities = { extensions: options.extensions };
       } catch (error) {
         if (signal.aborted || !(error instanceof McpRpcError || (error instanceof McpHttpError && error.status === 400))) throw error;
         this.sessionId = null;
@@ -350,18 +360,24 @@ export class RemoteMcpClient {
     if (this.closed) return Promise.reject(new McpHttpError("protocol", "client closed"));
     if (signal.aborted) return Promise.reject(new McpHttpError("network", "aborted"));
     const id = this.nextId++;
-    const frame = { jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) };
+    const wired = this.wireParams(method, params);
+    const frame = { jsonrpc: "2.0", id, method, ...(wired === undefined ? {} : { params: wired }) };
     const onAbort = () => {
       void this.notify("notifications/cancelled", { requestId: id, reason: "Request cancelled" }, AbortSignal.timeout(2_000)).catch(() => {});
     };
     if (method !== "initialize") signal.addEventListener("abort", onAbort, { once: true });
-    const reply = this.target.type === "sse" ? this.sseRequest(id, frame, signal) : this.streamableRequest(id, frame, signal);
+    const reply = (this.target.type === "sse" ? this.sseRequest(id, frame, signal) : this.streamableRequest(id, frame, signal))
+      .then((result) => {
+        if (method === "server/discover") this.noteDiscovery(wired, result);
+        return result;
+      });
     return reply.finally(() => signal.removeEventListener("abort", onAbort));
   }
 
   async notify(method: string, params: unknown, signal: AbortSignal): Promise<void> {
     if (this.closed) throw new McpHttpError("protocol", "client closed");
-    const frame = { jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) };
+    const wired = this.wireParams(method, params);
+    const frame = { jsonrpc: "2.0", method, ...(wired === undefined ? {} : { params: wired }) };
     if (this.target.type === "sse") {
       await this.ssePost(frame, signal);
       return;
@@ -388,12 +404,36 @@ export class RemoteMcpClient {
     }
   }
 
+  /** A DiscoverResult means the server speaks the modern era: keep the revision both sides support — the
+   * request's own when it is listed, else the newest offered — and carry it on every later request. Any
+   * other answer leaves the session legacy. */
+  private noteDiscovery(params: unknown, result: unknown): void {
+    if (!isRecord(result) || !Array.isArray(result.supportedVersions)) return;
+    const versions = result.supportedVersions.filter((version): version is string => typeof version === "string" && /^\d{4}-\d{2}-\d{2}$/.test(version));
+    const asked = isRecord(params) && isRecord(params._meta) && typeof params._meta[PROTOCOL_VERSION_META] === "string"
+      ? params._meta[PROTOCOL_VERSION_META] : undefined;
+    const selected = asked !== undefined && versions.includes(asked) ? asked : [...versions].sort().at(-1);
+    if (selected !== undefined && selected > PROTOCOL_VERSION) this.modernVersion = selected;
+  }
+
+  /** The modern era has no handshake: every request carries the selected revision, the client's capabilities
+   * and its info in `_meta`, and the header names the same revision. A params list (`[]`) cannot hold `_meta`. */
+  private wireParams(method: string, params: unknown): unknown {
+    if (this.modernVersion === null || method === "server/discover" || (params !== undefined && !isRecord(params))) return params;
+    const meta: Record<string, unknown> = isRecord(params) && isRecord(params._meta) ? { ...params._meta } : {};
+    meta[PROTOCOL_VERSION_META] = this.modernVersion;
+    meta[CLIENT_CAPABILITIES_META] ??= this.clientCapabilities;
+    meta[CLIENT_INFO_META] ??= this.clientInfo;
+    return { ...(isRecord(params) ? params : {}), _meta: meta };
+  }
+
   private headers(): Headers {
     const headers = new Headers();
     for (const [name, value] of Object.entries(this.target.headers)) headers.set(name, value);
     headers.set("accept", "application/json, text/event-stream");
     if (this.sessionId) headers.set("mcp-session-id", this.sessionId);
-    if (this.protocolVersion) headers.set("mcp-protocol-version", this.protocolVersion);
+    const version = this.modernVersion ?? this.protocolVersion;
+    if (version) headers.set("mcp-protocol-version", version);
     return headers;
   }
 

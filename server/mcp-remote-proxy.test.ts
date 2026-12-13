@@ -24,7 +24,7 @@ import { TEXT_ONLY_TOOLS_ENV } from "./mcp-text-only.ts";
 const TOKEN = "disposable-remote-fixture-token";
 type Frame = { id?: string | number; method?: string; params?: Record<string, unknown> };
 
-async function remoteFixture(mode: "http" | "event-stream" | "sse", options: { strictMetaVersion?: boolean; echoProtocolVersion?: string } = {}) {
+async function remoteFixture(mode: "http" | "event-stream" | "sse", options: { strictMetaVersion?: boolean; echoProtocolVersion?: string; requireModernMeta?: boolean } = {}) {
   const calls: string[] = [];
   const frames: Frame[] = [];
   const headers: IncomingMessage["headers"][] = [];
@@ -51,6 +51,16 @@ async function remoteFixture(mode: "http" | "event-stream" | "sse", options: { s
       const meta: unknown = frame.params?._meta;
       if (options.strictMetaVersion && frame.method !== "server/discover" && !!meta && typeof meta === "object" && Object.hasOwn(meta, "io.modelcontextprotocol/protocolVersion")) {
         return res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: frame.id ?? null, error: { code: -32600, message: "Unsupported protocol version" } }));
+      }
+      // A modern server (MCP 2026-07-28): discovery answered, then every request must carry its own
+      // protocol fields in _meta, with the header naming the same revision — Fastmail 400s "missing session ID".
+      if (options.requireModernMeta && typeof frame.method === "string" && !["server/discover", "initialize", "notifications/initialized"].includes(frame.method)) {
+        const fields = ["io.modelcontextprotocol/protocolVersion", "io.modelcontextprotocol/clientCapabilities", "io.modelcontextprotocol/clientInfo"];
+        const ready = !!meta && typeof meta === "object" && fields.every((key) => Object.hasOwn(meta, key))
+          && req.headers["mcp-protocol-version"] === (meta as Record<string, unknown>)["io.modelcontextprotocol/protocolVersion"];
+        if (!ready) {
+          return res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: frame.id ?? null, error: { code: -32603, message: "missing session ID" } }));
+        }
       }
       let result: unknown;
       let error: unknown;
@@ -287,6 +297,68 @@ describe("scoped remote MCP subprocess", () => {
     await answer();
     expect(fixture.headers.length).toBeGreaterThan(1);
     for (const header of fixture.headers.slice(1)) expect(header["mcp-protocol-version"]).toBe("2025-11-25");
+  });
+
+  it("keeps the modern per-request protocol fields a server asks for once discovery answers", async () => {
+    fixture = await remoteFixture("http", { requireModernMeta: true });
+    start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+    send({ id: "probe", method: "server/discover", params: { _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": { roots: { listChanged: true } },
+      "io.modelcontextprotocol/clientInfo": { name: "fixture", version: "1" },
+    } } });
+    expect((await answer()).result.supportedVersions).toEqual(["2026-07-28", "2025-06-18"]);
+    await initialize();
+    send({ id: 2, method: "tools/list", params: { _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": { roots: { listChanged: true } },
+      "io.modelcontextprotocol/clientInfo": { name: "fixture", version: "1" },
+      progressToken: "tok-1",
+    } } });
+    const listed = await answer();
+    expect(listed.error).toBeUndefined();
+    expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["read"]);
+    send({ id: 3, method: "tools/call", params: { name: "read", arguments: {} } });
+    expect((await answer()).result.content[0].text).toBe("read completed");
+    const upstreamList = fixture.frames.find((frame) => frame.method === "tools/list")!;
+    expect(upstreamList.params?._meta).toEqual({
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": { roots: { listChanged: true } },
+      "io.modelcontextprotocol/clientInfo": { name: "fixture", version: "1" },
+      progressToken: "tok-1",
+    });
+    for (const [index, frame] of fixture.frames.entries()) {
+      if (frame.method === "server/discover") continue;
+      expect(fixture.headers[index]!["mcp-protocol-version"]).toBe("2026-07-28");
+    }
+  });
+
+  it("puts the negotiated modern fields on the requests it writes itself in directory mode", async () => {
+    fixture = await remoteFixture("http", { requireModernMeta: true });
+    const proxy = mcpStdioServer(fixture.spec, { directory: { name: "notes", always: true } })!;
+    start({ command: proxy.command, args: proxy.args ?? [], env: proxy.env ?? {} });
+    send({ id: "probe", method: "server/discover", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } } });
+    expect((await answer()).result.supportedVersions).toEqual(["2026-07-28", "2025-06-18"]);
+    await initialize();
+    send({ id: 2, method: "tools/list" });
+    const listed = await answer();
+    expect(listed.error).toBeUndefined();
+    expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual([SEARCH_TOOL, DESCRIBE_TOOL, CALL_TOOL]);
+    send({ id: 3, method: "tools/call", params: { name: CALL_TOOL, arguments: { name: "read", arguments: {} } } });
+    expect((await answer()).result.content[0].text).toBe("read completed");
+    const upstream = fixture.frames.filter((frame) => frame.method !== "server/discover");
+    expect(upstream.map((frame) => frame.method)).toEqual(["initialize", "notifications/initialized", "tools/list", "tools/list", "tools/call"]);
+    for (const frame of upstream) {
+      expect(frame.params?._meta).toMatchObject({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { name: "OpenMausBot tool proxy", version: "1" },
+      });
+    }
+    for (const [index, frame] of fixture.frames.entries()) {
+      if (frame.method === "server/discover") continue;
+      expect(fixture.headers[index]!["mcp-protocol-version"]).toBe("2026-07-28");
+    }
   });
 
   it("writes an upstream failure to stderr as well as the reply", async () => {
